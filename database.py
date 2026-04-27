@@ -47,6 +47,13 @@ def init_db():
             status TEXT DEFAULT 'contacted',
             source TEXT
         );
+
+        CREATE TABLE IF NOT EXISTS check_ins (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            member_id INTEGER REFERENCES members(id),
+            location_id INTEGER REFERENCES locations(id),
+            check_in_time DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
     """)
 
     # Seed locations
@@ -106,6 +113,41 @@ def init_db():
             date = (datetime.now() - timedelta(days=days_ago)).strftime("%Y-%m-%d")
             c.execute("INSERT INTO leads (name, location_id, contact_date, status, source) VALUES (?,?,?,?,?)",
                       (name, loc, date, random.choice(statuses), random.choice(sources)))
+
+    # Seed check_ins — ~3 months of realistic data with morning/lunch/evening peaks
+    c.execute("SELECT COUNT(*) FROM check_ins")
+    if c.fetchone()[0] == 0:
+        import random
+        from datetime import datetime, timedelta
+        c.execute("SELECT id, location_id FROM members WHERE status='active'")
+        active_members = c.fetchall()
+        if active_members:
+            peak_weights = {
+                h: (5 if 7 <= h <= 9 else
+                    3 if 12 <= h <= 14 else
+                    4 if 17 <= h <= 20 else
+                    1 if 6 <= h <= 21 else 0)
+                for h in range(24)
+            }
+            hours = list(range(24))
+            weights = [peak_weights[h] for h in hours]
+            now = datetime.now()
+            batch = []
+            for day_offset in range(90):
+                day = now - timedelta(days=day_offset)
+                weekday = day.weekday()  # 0=Mon … 6=Sun
+                # More check-ins on Mon/Wed/Thu/Sat, fewer on Sun/Tue/Fri
+                daily_visits = random.randint(8, 18) if weekday in (0, 2, 3, 5) else random.randint(4, 12)
+                for _ in range(daily_visits):
+                    member_id, location_id = random.choice(active_members)
+                    hour = random.choices(hours, weights=weights, k=1)[0]
+                    minute = random.randint(0, 59)
+                    ts = day.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                    batch.append((member_id, location_id, ts.strftime("%Y-%m-%d %H:%M:%S")))
+            c.executemany(
+                "INSERT INTO check_ins (member_id, location_id, check_in_time) VALUES (?,?,?)",
+                batch
+            )
 
     conn.commit()
     conn.close()
@@ -221,3 +263,104 @@ def get_referral_stats(location_id=None):
     rows = c.fetchall()
     conn.close()
     return rows
+
+
+# ── Check-in query functions ──────────────────────────────────────────────────
+
+def get_peak_hours(location_id=None):
+    """Return list of (hour, count) for hours 0–23, optionally filtered by location."""
+    conn = get_connection()
+    c = conn.cursor()
+    loc_filter = "AND location_id = ?" if location_id else ""
+    params = (location_id,) if location_id else ()
+    c.execute(f"""
+        SELECT CAST(strftime('%H', check_in_time) AS INTEGER) AS hour, COUNT(*) AS cnt
+        FROM check_ins
+        WHERE 1=1 {loc_filter}
+        GROUP BY hour
+        ORDER BY hour
+    """, params)
+    rows = {r[0]: r[1] for r in c.fetchall()}
+    conn.close()
+    return [(h, rows.get(h, 0)) for h in range(24)]
+
+
+def get_checkins_heatmap(location_id=None):
+    """Return a 7×24 numpy-style list-of-lists [day_of_week][hour] of check-in counts.
+    day_of_week: 0=Mon … 6=Sun  (strftime('%w'): 0=Sun … 6=Sat → remapped)."""
+    conn = get_connection()
+    c = conn.cursor()
+    loc_filter = "AND location_id = ?" if location_id else ""
+    params = (location_id,) if location_id else ()
+    # SQLite strftime %w: 0=Sun,1=Mon,...,6=Sat → convert to 0=Mon,...,6=Sun
+    c.execute(f"""
+        SELECT
+            (CAST(strftime('%w', check_in_time) AS INTEGER) + 6) % 7 AS dow,
+            CAST(strftime('%H', check_in_time) AS INTEGER) AS hour,
+            COUNT(*) AS cnt
+        FROM check_ins
+        WHERE 1=1 {loc_filter}
+        GROUP BY dow, hour
+    """, params)
+    matrix = [[0] * 24 for _ in range(7)]
+    for dow, hour, cnt in c.fetchall():
+        matrix[dow][hour] = cnt
+    conn.close()
+    return matrix
+
+
+def get_bottleneck_slots(location_id=None, threshold=0.8):
+    """Return list of (day_label, hour, count) for slots exceeding threshold of max hourly count."""
+    matrix = get_checkins_heatmap(location_id)
+    max_val = max(matrix[d][h] for d in range(7) for h in range(24))
+    if max_val == 0:
+        return []
+    day_labels = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    cutoff = max_val * threshold
+    slots = []
+    for d in range(7):
+        for h in range(24):
+            if matrix[d][h] >= cutoff:
+                slots.append((day_labels[d], h, matrix[d][h]))
+    slots.sort(key=lambda x: -x[2])
+    return slots
+
+
+def get_daily_traffic(location_id=None):
+    """Return list of (date_str, count) for the last 30 days, optionally by location."""
+    conn = get_connection()
+    c = conn.cursor()
+    loc_filter = "AND location_id = ?" if location_id else ""
+    params = (location_id,) if location_id else ()
+    c.execute(f"""
+        SELECT date(check_in_time) AS day, COUNT(*) AS cnt
+        FROM check_ins
+        WHERE check_in_time >= date('now', '-30 days')
+        {loc_filter}
+        GROUP BY day
+        ORDER BY day
+    """, params)
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def get_daily_traffic_per_location():
+    """Return dict {location_name: [(date_str, count), ...]} for last 30 days."""
+    conn = get_connection()
+    c = conn.cursor()
+    c.execute("""
+        SELECT loc.name, date(ci.check_in_time) AS day, COUNT(*) AS cnt
+        FROM check_ins ci
+        JOIN locations loc ON loc.id = ci.location_id
+        WHERE ci.check_in_time >= date('now', '-30 days')
+        GROUP BY loc.id, day
+        ORDER BY loc.id, day
+    """)
+    from collections import defaultdict
+    result = defaultdict(list)
+    for loc_name, day, cnt in c.fetchall():
+        result[loc_name].append((day, cnt))
+    conn.close()
+    return dict(result)
+

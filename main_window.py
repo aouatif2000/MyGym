@@ -6,6 +6,7 @@ from datetime import datetime
 from styles import STYLESHEET, PRIMARY, SECONDARY, ACCENT, SIDEBAR_BG, WHITE, TEXT_MUTED, BORDER
 from dashboard_page import DashboardPage
 from sales_page import SalesKPIPage
+from checkins_page import CheckinsPage
 
 
 class MainWindow(QMainWindow):
@@ -38,9 +39,11 @@ class MainWindow(QMainWindow):
 
         self.dashboard_page = DashboardPage(self.user)
         self.sales_page = SalesKPIPage(self.user)
+        self.checkins_page = CheckinsPage(self.user)
 
         self.stack.addWidget(self.dashboard_page)  # index 0
         self.stack.addWidget(self.sales_page)       # index 1
+        self.stack.addWidget(self.checkins_page)    # index 2
 
         main_layout.addWidget(self.stack)
 
@@ -103,8 +106,9 @@ class MainWindow(QMainWindow):
         # Nav buttons
         self.nav_buttons = []
         nav_items = [
-            ("Dashboard",   0),
-            ("Sales & KPIs", 1),
+            ("Dashboard",      0),
+            ("Sales & KPIs",   1),
+            ("Check-ins",      2),
         ]
 
         for label, index in nav_items:
